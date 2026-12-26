@@ -1,0 +1,35 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Evaluation pairs and real resumes / job descriptions
+pairs.csv
+*pairs*.csv
+*.pdf
+*.docx
+*.doc
+resumes/
+jobs/
+job_descriptions/
+data/resumes/
+data/jobs/
+data/eval/
+uploads/
+
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# OS files
+.DS_Store

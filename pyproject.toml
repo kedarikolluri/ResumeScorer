@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/resume_matcher"]
+
+[project]
+name = "resume-matcher"
+version = "0.1.0"
+description = "Resume and Job Matcher"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "pypdf>=5.0.0",
+    "sentence-transformers>=3.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+    "python-dotenv>=1.0.1",
+    "psycopg[binary]>=3.2.0",
+    "pgvector>=0.3.6",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+resume-matcher = "resume_matcher.cli:main"
+resume-matcher-eval = "resume_matcher.evaluate:main"
+resume-matcher-api = "resume_matcher.api:run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "fpdf2>=2.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
