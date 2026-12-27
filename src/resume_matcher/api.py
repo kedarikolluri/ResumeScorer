@@ -6,6 +6,7 @@ strictly in memory and are never written to disk or any database table.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
@@ -14,12 +15,15 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from resume_matcher.db import (
@@ -32,8 +36,8 @@ from resume_matcher.db import (
 from resume_matcher.embeddings import (
     DEFAULT_EMBEDDING_DIM,
     Embedder,
-    SentenceTransformerEmbedder,
     embed_text_chunks,
+    get_default_embedder,
 )
 from resume_matcher.matcher import DEFAULT_SKILL_WEIGHT, MatchResult, match_resume_to_jd
 from resume_matcher.pdf_reader import PDFExtractionError, extract_resume_lines_from_bytes
@@ -149,12 +153,78 @@ def _validate_session_id(session_id: str | None) -> str:
     return session_id
 
 
-def _rate_limit_key(request: Request, session_id: str | None) -> str:
-    """Derive a rate-limit key from a valid session ID or client IP."""
-    if session_id is not None and SESSION_ID_RE.fullmatch(session_id):
-        return f"session:{session_id}"
-    host = request.client.host if request.client else "unknown"
-    return f"ip:{host}"
+def _parse_bool_env(name: str, default: bool) -> bool:
+    """Read a boolean environment variable, falling back to ``default``."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _parse_ip(raw: str | None) -> str | None:
+    """Validate and normalize an IPv4/IPv6 address string."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+
+def _resolve_client_ip(
+    request: Request,
+    *,
+    trust_proxy_headers: bool,
+    trusted_proxy_hops: int,
+) -> str:
+    """Resolve the client IP, optionally trusting reverse-proxy headers."""
+    if trust_proxy_headers:
+        true_client_ip = _parse_ip(request.headers.get("true-client-ip"))
+        if true_client_ip is not None:
+            return true_client_ip
+
+        cf_connecting_ip = _parse_ip(request.headers.get("cf-connecting-ip"))
+        if cf_connecting_ip is not None:
+            return cf_connecting_ip
+
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            valid_ips = [
+                ip for part in xff.split(",") if (ip := _parse_ip(part)) is not None
+            ]
+            if valid_ips:
+                if trusted_proxy_hops > 0:
+                    return valid_ips[max(0, len(valid_ips) - trusted_proxy_hops)]
+                return valid_ips[0]
+
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limit_key(
+    request: Request,
+    *,
+    trust_proxy_headers: bool,
+    trusted_proxy_hops: int,
+) -> str:
+    """Derive a rate-limit key strictly from the resolved client IP.
+
+    Session IDs are intentionally excluded so callers cannot bypass general or
+    LLM rate limits by rotating ``X-Session-Id`` headers.
+    """
+    client_ip = _resolve_client_ip(
+        request,
+        trust_proxy_headers=trust_proxy_headers,
+        trusted_proxy_hops=trusted_proxy_hops,
+    )
+    return f"ip:{client_ip}"
 
 
 def _enforce_rate_limit(
@@ -431,12 +501,15 @@ def create_app(
     general_rate_limiter: SlidingWindowRateLimiter | None = None,
     llm_rate_limiter: SlidingWindowRateLimiter | None = None,
     cors_origins: list[str] | None = None,
+    trust_proxy_headers: bool | None = None,
+    trusted_proxy_hops: int | None = None,
+    static_dir: str | Path | None = None,
 ) -> FastAPI:
     """Create and configure the Resume Matcher FastAPI application."""
     load_dotenv(override=False)
 
     active_embedder: Embedder = (
-        embedder if embedder is not None else SentenceTransformerEmbedder()
+        embedder if embedder is not None else get_default_embedder()
     )
 
     if job_store is not None:
@@ -484,6 +557,25 @@ def create_app(
             ),
         )
     )
+
+    active_trust_proxy_headers = (
+        trust_proxy_headers
+        if trust_proxy_headers is not None
+        else _parse_bool_env("TRUST_PROXY_HEADERS", False)
+    )
+    active_trusted_proxy_hops = max(
+        0,
+        trusted_proxy_hops
+        if trusted_proxy_hops is not None
+        else _parse_int_env("TRUSTED_PROXY_HOPS", 0),
+    )
+    active_static_dir: str | Path | None = (
+        static_dir
+        if static_dir is not None
+        else (os.environ.get("STATIC_DIR", "").strip() or None)
+    )
+    if isinstance(active_static_dir, str):
+        active_static_dir = active_static_dir.strip() or None
 
     if cors_origins is not None:
         resolved_cors_origins = list(cors_origins)
@@ -556,9 +648,12 @@ def create_app(
         skill_weight: float = Form(DEFAULT_SKILL_WEIGHT),
         include_suggestions: bool = Form(False),
         llm_consent: bool = Form(False),
-        x_session_id: str | None = Header(default=None, alias="X-Session-Id"),
     ) -> MatchResponse:
-        rate_key = _rate_limit_key(request, x_session_id)
+        rate_key = _rate_limit_key(
+            request,
+            trust_proxy_headers=active_trust_proxy_headers,
+            trusted_proxy_hops=active_trusted_proxy_hops,
+        )
         _enforce_rate_limit(
             general_limiter,
             rate_key,
@@ -617,7 +712,11 @@ def create_app(
         store = _require_job_store(active_store)
         _enforce_rate_limit(
             general_limiter,
-            _rate_limit_key(request, session_id),
+            _rate_limit_key(
+                request,
+                trust_proxy_headers=active_trust_proxy_headers,
+                trusted_proxy_hops=active_trusted_proxy_hops,
+            ),
             "Rate limit exceeded. Please wait before trying again.",
         )
 
@@ -642,7 +741,11 @@ def create_app(
         store = _require_job_store(active_store)
         _enforce_rate_limit(
             general_limiter,
-            _rate_limit_key(request, session_id),
+            _rate_limit_key(
+                request,
+                trust_proxy_headers=active_trust_proxy_headers,
+                trusted_proxy_hops=active_trusted_proxy_hops,
+            ),
             "Rate limit exceeded. Please wait before trying again.",
         )
 
@@ -688,7 +791,11 @@ def create_app(
         store = _require_job_store(active_store)
         _enforce_rate_limit(
             general_limiter,
-            _rate_limit_key(request, session_id),
+            _rate_limit_key(
+                request,
+                trust_proxy_headers=active_trust_proxy_headers,
+                trusted_proxy_hops=active_trusted_proxy_hops,
+            ),
             "Rate limit exceeded. Please wait before trying again.",
         )
 
@@ -712,7 +819,11 @@ def create_app(
     ) -> dict[str, Any]:
         session_id = _validate_session_id(x_session_id)
         store = _require_job_store(active_store)
-        rate_key = _rate_limit_key(request, session_id)
+        rate_key = _rate_limit_key(
+            request,
+            trust_proxy_headers=active_trust_proxy_headers,
+            trusted_proxy_hops=active_trusted_proxy_hops,
+        )
         _enforce_rate_limit(
             general_limiter,
             rate_key,
@@ -769,6 +880,31 @@ def create_app(
             "total_jobs_ranked": len(ranked),
         }
 
+    if active_static_dir is not None:
+        resolved_static_dir = Path(active_static_dir).resolve()
+        index_file = resolved_static_dir / "index.html"
+        if index_file.is_file():
+            assets_dir = resolved_static_dir / "assets"
+            if assets_dir.is_dir():
+                application.mount(
+                    "/assets",
+                    StaticFiles(directory=str(assets_dir)),
+                    name="assets",
+                )
+
+            @application.get("/{full_path:path}", include_in_schema=False)
+            def serve_spa(full_path: str) -> FileResponse:
+                if full_path == "api" or full_path.startswith("api/"):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Not Found",
+                    )
+                if full_path:
+                    candidate = (resolved_static_dir / full_path).resolve()
+                    if candidate.is_relative_to(resolved_static_dir) and candidate.is_file():
+                        return FileResponse(candidate)
+                return FileResponse(index_file)
+
     return application
 
 
@@ -777,8 +913,14 @@ app = create_app()
 
 def run() -> None:
     """Run the FastAPI server with uvicorn."""
-    uvicorn.run(
-        "resume_matcher.api:app",
-        host=os.environ.get("API_HOST", "127.0.0.1"),
-        port=_parse_int_env("API_PORT", 8000),
-    )
+    host = os.environ.get("API_HOST", "127.0.0.1")
+    port = _parse_int_env("PORT", _parse_int_env("API_PORT", 8000))
+    proxy_headers = _parse_bool_env("TRUST_PROXY_HEADERS", False)
+    kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "proxy_headers": proxy_headers,
+    }
+    if proxy_headers:
+        kwargs["forwarded_allow_ips"] = os.environ.get("FORWARDED_ALLOW_IPS", "*")
+    uvicorn.run("resume_matcher.api:app", **kwargs)

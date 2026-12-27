@@ -13,8 +13,8 @@ from pathlib import Path
 
 from resume_matcher.embeddings import (
     Embedder,
-    SentenceTransformerEmbedder,
     compute_embedding_similarity,
+    get_default_embedder,
 )
 from resume_matcher.matcher import DEFAULT_SKILL_WEIGHT, compute_match_score
 from resume_matcher.pdf_reader import PDFExtractionError, extract_resume_lines
@@ -704,7 +704,7 @@ def main(
         active_embedder = (
             embedder
             if embedder is not None
-            else SentenceTransformerEmbedder(model_name=args.model)
+            else get_default_embedder(model_name=args.model)
         )
 
         if args.tune_weight:

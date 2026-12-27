@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+DEFAULT_EMBEDDING_BACKEND = "onnx"
+DEFAULT_ONNX_MODEL_REPO = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_ONNX_MODEL_DIR = (
+    Path.home() / ".cache" / "resume-matcher" / "onnx" / "all-MiniLM-L6-v2"
+)
+CONTAINER_ONNX_MODEL_DIR = Path("/app/models/all-MiniLM-L6-v2")
+ONNX_MODEL_FILENAME = "model.onnx"
+ONNX_TOKENIZER_FILENAME = "tokenizer.json"
+DEFAULT_ONNX_BATCH_SIZE = 16
 DEFAULT_EMBEDDING_DIM = 384
 DEFAULT_MAX_WORDS = 100
 DEFAULT_OVERLAP_WORDS = 20
@@ -59,13 +70,228 @@ class SentenceTransformerEmbedder:
         return [[float(x) for x in row] for row in vectors]
 
 
+class _RawTokenizerAdapter:
+    """Adapter exposing untruncated token IDs from a ``tokenizers.Tokenizer``."""
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        """Encode ``text`` without truncation or padding and return token IDs."""
+        encoded = self._tokenizer.encode(text, add_special_tokens=add_special_tokens)
+        return list(encoded.ids)
+
+
+def download_onnx_model(
+    target_dir: str | Path,
+    model_repo: str = DEFAULT_ONNX_MODEL_REPO,
+    *,
+    force: bool = False,
+    timeout: float = 120.0,
+) -> Path:
+    """Download ONNX model weights and tokenizer JSON from Hugging Face over HTTPS."""
+    target_path = Path(target_dir)
+    target_path.mkdir(parents=True, exist_ok=True)
+
+    artifacts = (
+        ("onnx/model.onnx", target_path / ONNX_MODEL_FILENAME),
+        ("tokenizer.json", target_path / ONNX_TOKENIZER_FILENAME),
+    )
+
+    if not force and all(dest.exists() for _, dest in artifacts):
+        return target_path
+
+    import httpx
+
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        for remote_path, dest in artifacts:
+            if not force and dest.exists():
+                continue
+            url = f"https://huggingface.co/{model_repo}/resolve/main/{remote_path}"
+            tmp_path = dest.with_name(f"{dest.name}.tmp")
+            try:
+                with client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    with tmp_path.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            handle.write(chunk)
+                os.replace(tmp_path, dest)
+            except BaseException:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
+
+    return target_path
+
+
+class OnnxSentenceEmbedder:
+    """Lazy-loading CPU embedder backed by ONNX Runtime and ``tokenizers``."""
+
+    def __init__(
+        self,
+        model_dir: str | Path | None = None,
+        *,
+        model_repo: str = DEFAULT_ONNX_MODEL_REPO,
+        max_seq_length: int = DEFAULT_MAX_TOKENS,
+        batch_size: int = DEFAULT_ONNX_BATCH_SIZE,
+        auto_download: bool = True,
+    ) -> None:
+        if max_seq_length < 4:
+            raise ValueError(f"max_seq_length must be >= 4, got {max_seq_length}")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+        env_model_dir = os.environ.get("ONNX_MODEL_DIR", "").strip()
+        if model_dir is not None:
+            resolved_dir = Path(model_dir)
+        elif env_model_dir:
+            resolved_dir = Path(env_model_dir)
+        elif (CONTAINER_ONNX_MODEL_DIR / ONNX_MODEL_FILENAME).exists():
+            resolved_dir = CONTAINER_ONNX_MODEL_DIR
+        else:
+            resolved_dir = DEFAULT_ONNX_MODEL_DIR
+
+        self.model_dir = resolved_dir
+        self.model_repo = model_repo
+        self._max_seq_length = int(max_seq_length)
+        self.batch_size = int(batch_size)
+        self.auto_download = auto_download
+
+        self._session: Any = None
+        self._count_tokenizer: Any = None
+        self._batch_tokenizer: Any = None
+        self._input_names: set[str] = set()
+
+    def _ensure_loaded(self) -> None:
+        """Lazily verify/download model assets and initialize ONNX Runtime."""
+        if self._session is not None:
+            return
+
+        model_path = self.model_dir / ONNX_MODEL_FILENAME
+        tokenizer_path = self.model_dir / ONNX_TOKENIZER_FILENAME
+        missing = [p.name for p in (model_path, tokenizer_path) if not p.exists()]
+        if missing:
+            if self.auto_download:
+                download_onnx_model(self.model_dir, self.model_repo)
+            else:
+                missing_list = ", ".join(missing)
+                raise FileNotFoundError(
+                    f"Missing ONNX model file(s) in {self.model_dir}: {missing_list}. "
+                    f"Run: python -m resume_matcher.embeddings --download {self.model_dir}"
+                )
+
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        count_tok = Tokenizer.from_file(str(tokenizer_path))
+        count_tok.no_truncation()
+        count_tok.no_padding()
+        self._count_tokenizer = _RawTokenizerAdapter(count_tok)
+
+        batch_tok = Tokenizer.from_file(str(tokenizer_path))
+        batch_tok.enable_padding(pad_id=0, pad_token="[PAD]")
+        batch_tok.enable_truncation(max_length=self._max_seq_length)
+        self._batch_tokenizer = batch_tok
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = True
+
+        self._session = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        self._input_names = {inp.name for inp in self._session.get_inputs()}
+
+    @property
+    def tokenizer(self) -> Any:
+        """Return the untruncated token-counting tokenizer adapter."""
+        self._ensure_loaded()
+        return self._count_tokenizer
+
+    @property
+    def max_seq_length(self) -> int:
+        """Return the maximum sequence length in tokens without loading the model."""
+        return self._max_seq_length
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Embed texts using mean pooling and L2 normalization."""
+        if not texts:
+            return []
+
+        self._ensure_loaded()
+        import numpy as np
+
+        results: list[list[float]] = []
+        for start in range(0, len(texts), self.batch_size):
+            batch = texts[start : start + self.batch_size]
+            encodings = self._batch_tokenizer.encode_batch(batch)
+
+            input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
+            attention_mask = np.asarray(
+                [enc.attention_mask for enc in encodings], dtype=np.int64
+            )
+            feeds: dict[str, Any] = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            if "token_type_ids" in self._input_names:
+                feeds["token_type_ids"] = np.asarray(
+                    [enc.type_ids for enc in encodings], dtype=np.int64
+                )
+
+            outputs = self._session.run(None, feeds)
+            token_embeddings = np.asarray(outputs[0], dtype=np.float32)
+
+            mask = np.expand_dims(attention_mask, axis=-1).astype(np.float32)
+            summed = np.sum(token_embeddings * mask, axis=1)
+            counts = np.clip(np.sum(mask, axis=1), a_min=1e-9, a_max=None)
+            pooled = summed / counts
+
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            normalized = pooled / np.maximum(norms, 1e-12)
+            results.extend([[float(x) for x in row] for row in normalized])
+
+        return results
+
+
+def get_default_embedder(model_name: str | None = None) -> Embedder:
+    """Return the configured default embedder backend."""
+    backend = (
+        os.environ.get("EMBEDDING_BACKEND", DEFAULT_EMBEDDING_BACKEND).strip().lower()
+        or DEFAULT_EMBEDDING_BACKEND
+    )
+    if backend in {"sentence-transformers", "sentence_transformers", "torch"}:
+        return SentenceTransformerEmbedder(model_name=model_name)
+    if backend == "onnx":
+        if model_name:
+            if Path(model_name).is_dir():
+                return OnnxSentenceEmbedder(model_dir=model_name)
+            if "/" in model_name:
+                return OnnxSentenceEmbedder(model_repo=model_name)
+            if os.sep in model_name or (os.altsep and os.altsep in model_name):
+                return OnnxSentenceEmbedder(model_dir=model_name)
+            return OnnxSentenceEmbedder()
+        return OnnxSentenceEmbedder()
+    raise ValueError(
+        f"Unsupported EMBEDDING_BACKEND: {backend!r}. "
+        "Expected 'onnx' or 'sentence-transformers'."
+    )
+
+
 def _count_tokens(text: str, tokenizer: Any) -> int:
     """Return the token count for ``text`` including special tokens when supported."""
     if hasattr(tokenizer, "encode"):
         try:
-            return len(tokenizer.encode(text, add_special_tokens=True))
+            encoded = tokenizer.encode(text, add_special_tokens=True)
         except TypeError:
-            return len(tokenizer.encode(text))
+            encoded = tokenizer.encode(text)
+        if hasattr(encoded, "ids"):
+            return len(encoded.ids)
+        return len(encoded)
     return len(tokenizer(text)["input_ids"])
 
 
@@ -275,7 +501,7 @@ def chunk_for_embedder(
     if not text.strip():
         return []
 
-    if isinstance(embedder, SentenceTransformerEmbedder) or (
+    if isinstance(embedder, (SentenceTransformerEmbedder, OnnxSentenceEmbedder)) or (
         hasattr(embedder, "tokenizer") and hasattr(embedder, "max_seq_length")
     ):
         return chunk_text(
@@ -393,3 +619,38 @@ def compute_embedding_similarity(
     resume_vectors = all_vectors[: len(resume_chunks)]
     job_vectors = all_vectors[len(resume_chunks) :]
     return compute_similarity_from_vectors(resume_vectors, job_vectors)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI helper for downloading ONNX embedding model artifacts."""
+    parser = argparse.ArgumentParser(
+        description="Manage ONNX embedding model assets for resume-matcher."
+    )
+    parser.add_argument(
+        "--download",
+        metavar="DIR",
+        required=True,
+        help="Target directory for model.onnx and tokenizer.json.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=DEFAULT_ONNX_MODEL_REPO,
+        help=f"Hugging Face model repository (default: {DEFAULT_ONNX_MODEL_REPO}).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download model files even if they already exist.",
+    )
+    args = parser.parse_args(argv)
+    downloaded_dir = download_onnx_model(
+        args.download,
+        model_repo=args.repo,
+        force=args.force,
+    )
+    print(downloaded_dir)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

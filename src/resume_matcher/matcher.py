@@ -7,8 +7,8 @@ from pathlib import Path
 
 from resume_matcher.embeddings import (
     Embedder,
-    SentenceTransformerEmbedder,
     compute_embedding_similarity,
+    get_default_embedder,
 )
 from resume_matcher.pdf_reader import extract_resume_lines
 from resume_matcher.skills import (
@@ -141,7 +141,7 @@ def match_resume_to_jd(
         active_embedder = (
             embedder
             if embedder is not None
-            else SentenceTransformerEmbedder(model_name=model_name)
+            else get_default_embedder(model_name=model_name)
         )
         resume_text = "\n".join(resume_lines)
         embedding_sim: float | None = compute_embedding_similarity(

@@ -1,0 +1,42 @@
+# Secrets and environment files
+.env
+.env.*
+
+# Real resumes, job descriptions, and evaluation CSVs
+*.pdf
+*.docx
+*.doc
+pairs.csv
+*pairs*.csv
+resumes/
+jobs/
+job_descriptions/
+data/resumes/
+data/jobs/
+data/eval/
+uploads/
+
+# VCS, CI, and local docs
+.git/
+.github/
+.gitignore
+PROGRESS.md
+PROJECT.md
+README.md
+
+# Python virtualenvs, caches, and tests
+.venv/
+tests/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Frontend local artifacts
+frontend/node_modules/
+frontend/dist/
+
+# OS metadata
+.DS_Store
