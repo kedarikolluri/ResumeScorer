@@ -1,4 +1,4 @@
-# Resume-Scorer ✨
+# Resume Scorer ✨
 
 Match your PDF resume to any job description, see a transparent **0–100 score**, spot **matched and missing skills**, and inspect the **exact resume lines** backing every match—without ever inventing experience.
 
