@@ -69,6 +69,9 @@ def _build_client(
     max_jobs_per_session: int = 20,
     general_rate_limiter: SlidingWindowRateLimiter | None = None,
     llm_rate_limiter: SlidingWindowRateLimiter | None = None,
+    trust_proxy_headers: bool | None = None,
+    trusted_proxy_hops: int | None = None,
+    static_dir: str | Path | None = None,
 ) -> tuple[TestClient, TokenBagEmbedder, InMemoryJobStore | None, SuggestionProvider]:
     active_embedder = embedder or TokenBagEmbedder(dim=256, max_tokens=120)
     active_store = job_store
@@ -87,6 +90,9 @@ def _build_client(
         or SlidingWindowRateLimiter(max_requests=100, window_seconds=60),
         llm_rate_limiter=llm_rate_limiter
         or SlidingWindowRateLimiter(max_requests=20, window_seconds=60),
+        trust_proxy_headers=trust_proxy_headers,
+        trusted_proxy_hops=trusted_proxy_hops,
+        static_dir=static_dir,
     )
     return TestClient(app), active_embedder, active_store, active_provider
 
@@ -1007,3 +1013,320 @@ def test_rank_jobs_both_providers_fail_returns_200_with_notice_on_top_job(
     assert second_match["suggestions_provider"] is None
     assert second_match["suggestions_notice"] is None
     assert second_match["missing_skill_guidance"] is None
+
+
+def test_rate_limiting_render_true_client_ip_isolation() -> None:
+    now = 2000.0
+    embedder = TokenBagEmbedder(dim=256)
+    store = InMemoryJobStore(embedding_dim=embedder.dim)
+    gen_limiter = SlidingWindowRateLimiter(
+        max_requests=2,
+        window_seconds=60,
+        clock=lambda: now,
+    )
+    client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        general_rate_limiter=gen_limiter,
+        trust_proxy_headers=True,
+        trusted_proxy_hops=0,
+    )
+
+    headers_ip1 = {"X-Session-Id": SESSION_A, "True-Client-IP": "198.51.100.10"}
+    headers_ip2 = {"X-Session-Id": SESSION_B, "True-Client-IP": "203.0.113.20"}
+
+    assert client.get("/api/jobs", headers=headers_ip1).status_code == 200
+    assert client.get("/api/jobs", headers=headers_ip1).status_code == 200
+    blocked_ip1 = client.get("/api/jobs", headers=headers_ip1)
+    assert blocked_ip1.status_code == 429
+    assert int(blocked_ip1.headers["Retry-After"]) >= 1
+
+    # Different real client IP behind Render proxy has its own independent bucket
+    assert client.get("/api/jobs", headers=headers_ip2).status_code == 200
+    assert client.get("/api/jobs", headers=headers_ip2).status_code == 200
+    assert client.get("/api/jobs", headers=headers_ip2).status_code == 429
+
+
+def test_rate_limiting_blocks_session_id_rotation_same_ip(tmp_path: Path) -> None:
+    now = 2500.0
+    pdf_data = _pdf_bytes(tmp_path, "rotate_resume.pdf", SAMPLE_RESUME_LINES)
+    embedder = TokenBagEmbedder(dim=256)
+    store = InMemoryJobStore(embedding_dim=embedder.dim)
+
+    # 1. General rate limit cannot be bypassed by rotating X-Session-Id
+    gen_client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        general_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=2,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        trust_proxy_headers=True,
+        trusted_proxy_hops=0,
+    )
+    same_ip = "198.51.100.42"
+    assert (
+        gen_client.get(
+            "/api/jobs",
+            headers={"X-Session-Id": "session-rotate-000001", "True-Client-IP": same_ip},
+        ).status_code
+        == 200
+    )
+    assert (
+        gen_client.get(
+            "/api/jobs",
+            headers={"X-Session-Id": "session-rotate-000002", "True-Client-IP": same_ip},
+        ).status_code
+        == 200
+    )
+    blocked_gen = gen_client.get(
+        "/api/jobs",
+        headers={"X-Session-Id": "session-rotate-000003", "True-Client-IP": same_ip},
+    )
+    assert blocked_gen.status_code == 429
+    assert int(blocked_gen.headers["Retry-After"]) >= 1
+
+    # 2. LLM rate limit cannot be bypassed by rotating X-Session-Id
+    provider = FakeSuggestionProvider()
+    llm_client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        suggestion_provider=provider,
+        general_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=50,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        llm_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=1,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        trust_proxy_headers=True,
+        trusted_proxy_hops=0,
+    )
+    first_llm = llm_client.post(
+        "/api/match",
+        headers={"X-Session-Id": "session-llm-rot-000001", "True-Client-IP": same_ip},
+        files={"resume": ("rotate_resume.pdf", pdf_data, "application/pdf")},
+        data={
+            "job_description": SAMPLE_JD_TEXT,
+            "include_suggestions": "true",
+            "llm_consent": "true",
+        },
+    )
+    assert first_llm.status_code == 200
+    assert provider.call_count == 1
+
+    second_llm = llm_client.post(
+        "/api/match",
+        headers={"X-Session-Id": "session-llm-rot-000002", "True-Client-IP": same_ip},
+        files={"resume": ("rotate_resume.pdf", pdf_data, "application/pdf")},
+        data={
+            "job_description": SAMPLE_JD_TEXT,
+            "include_suggestions": "true",
+            "llm_consent": "true",
+        },
+    )
+    assert second_llm.status_code == 429
+    assert int(second_llm.headers["Retry-After"]) >= 1
+    assert provider.call_count == 1
+
+
+def test_rate_limiting_cf_connecting_ip_and_xff_modes() -> None:
+    now = 3000.0
+    embedder = TokenBagEmbedder(dim=256)
+    store = InMemoryJobStore(embedding_dim=embedder.dim)
+
+    # 1. CF-Connecting-IP and X-Forwarded-For leftmost (trusted_proxy_hops=0, Render default)
+    render_client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        general_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=1,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        trust_proxy_headers=True,
+        trusted_proxy_hops=0,
+    )
+    assert (
+        render_client.get(
+            "/api/jobs",
+            headers={"X-Session-Id": SESSION_A, "CF-Connecting-IP": "198.51.100.5"},
+        ).status_code
+        == 200
+    )
+    assert (
+        render_client.get(
+            "/api/jobs",
+            headers={"X-Session-Id": SESSION_B, "CF-Connecting-IP": "198.51.100.5"},
+        ).status_code
+        == 429
+    )
+    assert (
+        render_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_A,
+                "X-Forwarded-For": "203.0.113.1, 10.0.0.1",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        render_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_B,
+                "X-Forwarded-For": "203.0.113.1, 10.0.0.2",
+            },
+        ).status_code
+        == 429
+    )
+    assert (
+        render_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_A,
+                "X-Forwarded-For": "203.0.113.9, 10.0.0.1",
+            },
+        ).status_code
+        == 200
+    )
+
+    # 2. X-Forwarded-For right-hop (trusted_proxy_hops=1 defeats spoofed leftmost IP)
+    hop_client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        general_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=1,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        trust_proxy_headers=True,
+        trusted_proxy_hops=1,
+    )
+    assert (
+        hop_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_A,
+                "X-Forwarded-For": "192.0.2.1, 203.0.113.77",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        hop_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_B,
+                "X-Forwarded-For": "192.0.2.99, 203.0.113.77",
+            },
+        ).status_code
+        == 429
+    )
+    assert (
+        hop_client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_A,
+                "X-Forwarded-For": "192.0.2.1, 203.0.113.88",
+            },
+        ).status_code
+        == 200
+    )
+
+
+def test_rate_limiting_ignores_proxy_headers_when_disabled() -> None:
+    now = 3500.0
+    embedder = TokenBagEmbedder(dim=256)
+    store = InMemoryJobStore(embedding_dim=embedder.dim)
+    client, _, _, _ = _build_client(
+        embedder=embedder,
+        job_store=store,
+        general_rate_limiter=SlidingWindowRateLimiter(
+            max_requests=2,
+            window_seconds=60,
+            clock=lambda: now,
+        ),
+        trust_proxy_headers=False,
+        trusted_proxy_hops=0,
+    )
+
+    assert (
+        client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_A,
+                "True-Client-IP": "198.51.100.1",
+                "X-Forwarded-For": "203.0.113.1",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/jobs",
+            headers={
+                "X-Session-Id": SESSION_B,
+                "True-Client-IP": "198.51.100.2",
+                "X-Forwarded-For": "203.0.113.2",
+            },
+        ).status_code
+        == 200
+    )
+    blocked = client.get(
+        "/api/jobs",
+        headers={
+            "X-Session-Id": "session-charlie-11223344",
+            "True-Client-IP": "198.51.100.3",
+            "X-Forwarded-For": "203.0.113.3",
+        },
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+
+
+def test_spa_static_serving_and_api_404_preservation(tmp_path: Path) -> None:
+    static_dir = tmp_path / "dist"
+    assets_dir = static_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    index_html = "<!doctype html><html><body>resume-matcher-spa</body></html>"
+    app_js = "console.log('spa-loaded');"
+    (static_dir / "index.html").write_text(index_html, encoding="utf-8")
+    (assets_dir / "app.js").write_text(app_js, encoding="utf-8")
+
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP_SECRET_OUTSIDE_STATIC_DIR", encoding="utf-8")
+
+    client, _, _, _ = _build_client(static_dir=static_dir)
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "resume-matcher-spa" in root.text
+
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200
+    assert "spa-loaded" in asset.text
+
+    spa_route = client.get("/saved")
+    assert spa_route.status_code == 200
+    assert "resume-matcher-spa" in spa_route.text
+
+    api_missing = client.get("/api/does-not-exist")
+    assert api_missing.status_code == 404
+    assert api_missing.json() == {"detail": "Not Found"}
+
+    # Path traversal attempts never expose files outside static_dir
+    for traversal_path in (
+        "/../../etc/passwd",
+        "/%2e%2e/secret.txt",
+        "/../secret.txt",
+    ):
+        resp = client.get(traversal_path)
+        assert "TOP_SECRET_OUTSIDE_STATIC_DIR" not in resp.text
+        assert "root:" not in resp.text
+        assert resp.status_code in {200, 404}

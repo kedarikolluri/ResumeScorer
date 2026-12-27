@@ -108,3 +108,46 @@
 - Python suite (`.venv/bin/pytest -v`): **162 passed, 3 skipped in 0.72s** (skipped: `test_live_pgvector_roundtrip_and_cli_parity`, `test_live_nvidia_provider_directly`, `test_live_groq_provider_directly`).
 - Frontend tests (`npm test`): **8 passed (8) in 1.18s**.
 - Frontend build (`npm run build`): **passed cleanly in 217ms**.
+
+---
+
+## Phase 4 — ONNX Runtime, Single Docker Container (512 MB Render Target), Proxy Rate Limiting & Offline CI (Complete)
+
+**Completed:** 2026-12-27
+
+### What Was Built
+- **Dependency split (`pyproject.toml`):** Moved `sentence-transformers` out of core dependencies into optional `[torch]` + `dev` group. Production uses `onnxruntime>=1.19.0`, `tokenizers>=0.20.0,<1.0` (pinned after live Docker caught breaking API changes in `tokenizers 1.0.1`), and `numpy>=1.26.0` — **zero PyTorch** in the container.
+- **ONNX Runtime embedder (`src/resume_matcher/embeddings.py`, `matcher.py`, `evaluate.py`, `tests/test_embeddings.py`):**
+  - Added `OnnxSentenceEmbedder` (batched `batch_size=16`, single-threaded `CPUExecutionProvider`, attention-masked mean pooling, L2 normalization, separate untruncated counting tokenizer so chunking enforces true 256-token limits).
+  - Added `download_onnx_model()` using `httpx` (no `huggingface_hub` / `transformers` / `torch`) and CLI `--download <dir>`.
+  - Added `get_default_embedder()` defaulting to `onnx` (overridable via `EMBEDDING_BACKEND=sentence-transformers`).
+- **Render proxy-aware rate limiting & SPA serving (`src/resume_matcher/api.py`, `.env.example`, `tests/test_api.py`):**
+  - Fixed `X-Session-Id` rotation bypass: rate limiting now always keys by resolved client IP (`True-Client-IP` → `CF-Connecting-IP` → `X-Forwarded-For` leftmost when `TRUSTED_PROXY_HOPS=0` or right-hop when `> 0`), keeping `X-Session-Id` strictly for job ownership isolation and per-session job caps.
+  - Added `STATIC_DIR` SPA serving after `/api/*` routes with path-traversal protection and preserved `/api/*` `404` responses.
+  - Updated `run()` to respect `PORT` and enable Uvicorn `proxy_headers` when `TRUST_PROXY_HEADERS=true`.
+- **Docker, `.dockerignore`, & GitHub Actions CI (`Dockerfile`, `.dockerignore`, `.github/workflows/ci.yml`, `tests/test_docker_config.py`):**
+  - Multi-stage non-root (`appuser`, `uid=1000`) image serving React build + FastAPI + preloaded `all-MiniLM-L6-v2` ONNX model (`PRELOAD_MODEL=true`), `OMP_NUM_THREADS=1`, `ORT_DISABLE_ALL_TELEMETRY=1`, `MALLOC_ARENA_MAX=2`, `--workers 1`, `--proxy-headers`.
+  - `.dockerignore` excludes `.env`, `.env.*`, `*.pdf`, `pairs.csv`, resumes/jobs, tests, `.venv`, `node_modules`, `.git`.
+  - `.github/workflows/ci.yml` runs offline `backend-tests` (no PyTorch), `frontend-tests`, and `docker-smoke` (`--memory=512m --memory-swap=512m`) with zero secrets.
+- **Documentation (`README.md`):** Added single-container Docker instructions, measured 512 MB footprint, Render Free Tier deployment steps (not deployed), Render proxy header notes, and CI overview.
+
+### ONNX Runtime vs. PyTorch Comparison (Made-Up Samples)
+| Sample | PT Emb | ONNX Emb | Diff | PT Match | ONNX Match | Diff | Max Tokens (PT/ONNX) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| Strong match (Alex Rivera vs Full-Stack) | 57.8 | 57.8 | **0.00** | 66.0 | 66.0 | **0.00** | 70 / 70 |
+| Partial match (Alex Rivera vs Cloud/DevOps) | 46.8 | 46.8 | **0.00** | 42.7 | 42.7 | **0.00** | 70 / 70 |
+| Poor match (Chef vs Backend Python) | 10.3 | 10.3 | **0.00** | 4.1 | 4.1 | **0.00** | 44 / 44 |
+| Long 600+ word resume (Python/FastAPI tail) | 77.1 | 77.1 | **0.00** | 90.8 | 90.8 | **0.00** | 136 / 136 |
+| Dense URL/punctuation/camelCase resume | 67.3 | 67.3 | **0.00** | 86.9 | 86.9 | **0.00** | 256 / 256 |
+
+### Local Docker `--memory=512m --memory-swap=512m` Benchmark
+- **Image size:** `209 MB` compressed / `725 MB` unpacked (`model.onnx` = 90.4 MB, `tokenizer.json` = 466 KB, no `torch`/`sentence_transformers`/`transformers`/`.env`, `uid=1000`).
+- **Idle memory:** `63.6 MiB` (`docker stats`: `56.54 MiB / 512 MiB`, `11.04%`).
+- **After standard + long multi-chunk `POST /api/match`:** peak **`255.9 MiB`** (`docker stats`: `248.4 MiB / 512 MiB`, `48.51%`).
+- **After saving 5 jobs + `POST /api/match` + `POST /api/jobs/rank` (single Uvicorn worker):** peak **`256.1 MiB`** (`docker stats`: `248.7 MiB / 512 MiB`, `48.57%`), **`OOMKilled: false`**.
+- **Note:** Initial Docker run caught `tokenizers 1.0.1` removing `no_truncation()`/`no_padding()`; fixed by pinning `tokenizers>=0.20.0,<1.0` in `pyproject.toml`.
+
+### Subagent Tasks (Phase 4)
+1. **ONNX Embeddings Engineer:** `embeddings.py`, `matcher.py`, `evaluate.py`, `tests/test_embeddings.py` — 69 passed
+2. **Proxy & SPA API Engineer:** `api.py`, `.env.example`, `tests/test_api.py` — 19 passed
+3. **Docker & CI Engineer:** `.dockerignore`, `Dockerfile`, `.github/workflows/ci.yml`, `tests/test_docker_config.py` — 3 passed
