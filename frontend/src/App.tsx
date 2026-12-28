@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import {
   ApiError,
@@ -9,7 +9,10 @@ import {
   matchResume,
   rankSavedJobs,
 } from "./api";
-import { MatchResultsCard } from "./components/MatchResultsCard";
+import { Header } from "./components/Header";
+import { MatchView } from "./components/MatchView";
+import { ResultView } from "./components/ResultView";
+import { SavedJobsView } from "./components/SavedJobsView";
 import { getOrCreateSessionId } from "./session";
 import type { HealthResponse, JobResponse, MatchResponse, RankedJobResult } from "./types";
 
@@ -20,9 +23,6 @@ const DEFAULT_MAX_JD_CHARS = 30000;
 const DEFAULT_MAX_JOBS_PER_SESSION = 20;
 const MAX_JOB_TITLE_CHARS = 200;
 const DEFAULT_SKILL_WEIGHT = 0.6;
-
-const LLM_PRIVACY_NOTICE =
-  "Optional: Enabling suggestions sends your resume text (with emails, phone numbers, and links removed) and the job description to NVIDIA (primary LLM provider) and, if NVIDIA is unavailable, to Groq (fallback LLM provider). Your resume is never stored. Leave unchecked to keep matching local.";
 
 function validatePdfFile(file: File | null, maxBytes: number): string | null {
   if (!file) {
@@ -60,22 +60,10 @@ function extractErrorMessage(err: unknown): string {
   return "An unexpected error occurred. Please try again.";
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function previewDescription(text: string, limit = 160): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length <= limit) return normalized;
-  return `${normalized.slice(0, limit)}…`;
-}
-
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("single");
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [sessionId] = useState<string>(() => getOrCreateSessionId());
+  useState<string>(() => getOrCreateSessionId());
 
   // Single match state
   const [singleFile, setSingleFile] = useState<File | null>(null);
@@ -105,16 +93,6 @@ export default function App() {
   const [rankLoading, setRankLoading] = useState(false);
   const [rankError, setRankError] = useState<string | null>(null);
   const [rankedResults, setRankedResults] = useState<RankedJobResult[] | null>(null);
-
-  const singleFileId = useId();
-  const singleJdId = useId();
-  const singleWeightId = useId();
-  const singleSuggestId = useId();
-  const jobTitleId = useId();
-  const jobDescId = useId();
-  const rankFileId = useId();
-  const rankWeightId = useId();
-  const rankSuggestId = useId();
 
   const maxPdfBytes = health?.max_pdf_bytes ?? DEFAULT_MAX_PDF_BYTES;
   const maxJdChars = health?.max_jd_chars ?? DEFAULT_MAX_JD_CHARS;
@@ -317,422 +295,79 @@ export default function App() {
     }
   }
 
-  const singleSkillPct = Math.round(singleSkillWeight * 100);
-  const rankSkillPct = Math.round(rankSkillWeight * 100);
+  const showingResult = activeTab === "single" && singleResult !== null;
 
   return (
-    <div className="app-shell">
-      <header className="app-header">
-        <div className="header-inner">
-          <div className="header-top">
-            <div>
-              <h1 className="app-title">Resume &amp; Job Matcher</h1>
-              <p className="app-subtitle">
-                Grounded skill matching backed by verbatim resume lines.
-              </p>
-            </div>
-            <div className="privacy-pill" aria-label="Privacy summary">
-              No accounts needed · Private session ID · Resumes are never stored
-            </div>
-          </div>
-
-          <nav className="tab-nav" aria-label="Primary">
-            <button
-              type="button"
-              className={`tab-button ${activeTab === "single" ? "active" : ""}`}
-              aria-current={activeTab === "single" ? "page" : undefined}
-              onClick={() => setActiveTab("single")}
-            >
-              Match Single Job
-            </button>
-            <button
-              type="button"
-              className={`tab-button ${activeTab === "saved" ? "active" : ""}`}
-              aria-current={activeTab === "saved" ? "page" : undefined}
-              onClick={() => setActiveTab("saved")}
-            >
-              Saved Jobs &amp; Rank
-            </button>
-          </nav>
-        </div>
-      </header>
-
-      <main className="app-main">
-        {activeTab === "single" ? (
-          <>
-            <section className="card" aria-labelledby="single-match-heading">
-              <h2 id="single-match-heading" className="card-title">
-                Match a Resume to a Job Description
-              </h2>
-              <p className="card-description">
-                Upload a PDF resume and paste a job description to see your score, matched skills
-                with supporting lines, and missing skills.
-              </p>
-
-              <form className="form-grid" onSubmit={handleSingleSubmit} noValidate>
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={singleFileId} className="field-label">
-                      Resume (PDF only)
-                    </label>
-                    <span className="field-hint">
-                      Max {Math.round(maxPdfBytes / (1024 * 1024))} MB
-                    </span>
-                  </div>
-                  <input
-                    id={singleFileId}
-                    type="file"
-                    accept=".pdf,application/pdf"
-                    className="file-input"
-                    onChange={handleSingleFileChange}
-                    aria-invalid={Boolean(singleFileError)}
-                  />
-                  {singleFile && !singleFileError && (
-                    <span className="file-meta">
-                      Selected: {singleFile.name} ({formatBytes(singleFile.size)})
-                    </span>
-                  )}
-                  {singleFileError && (
-                    <div className="alert alert-error" role="alert">
-                      {singleFileError}
-                    </div>
-                  )}
-                </div>
-
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={singleJdId} className="field-label">
-                      Job Description
-                    </label>
-                    <span
-                      className={`char-counter ${
-                        jobDescription.length > maxJdChars ? "over-limit" : ""
-                      }`}
-                      aria-live="polite"
-                    >
-                      {jobDescription.length.toLocaleString()} / {maxJdChars.toLocaleString()}
-                    </span>
-                  </div>
-                  <textarea
-                    id={singleJdId}
-                    className="text-area"
-                    value={jobDescription}
-                    onChange={(e) => {
-                      setJobDescription(e.target.value);
-                      if (singleError) setSingleError(null);
-                    }}
-                    placeholder="Paste the full job description here..."
-                  />
-                </div>
-
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={singleWeightId} className="field-label">
-                      Skill Weight
-                    </label>
-                    <span className="weight-badge">
-                      {singleSkillWeight.toFixed(2)} ({singleSkillPct}% skill overlap /{" "}
-                      {100 - singleSkillPct}% embedding similarity)
-                    </span>
-                  </div>
-                  <div className="range-row">
-                    <input
-                      id={singleWeightId}
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      value={singleSkillWeight}
-                      onChange={(e) => setSingleSkillWeight(parseFloat(e.target.value))}
-                      className="range-input"
-                    />
-                  </div>
-                </div>
-
-                <fieldset className="privacy-fieldset">
-                  <legend>Optional LLM Suggestions</legend>
-                  <label htmlFor={singleSuggestId} className="checkbox-label">
-                    <input
-                      id={singleSuggestId}
-                      type="checkbox"
-                      checked={singleIncludeSuggestions}
-                      onChange={(e) => setSingleIncludeSuggestions(e.target.checked)}
-                    />
-                    <span>Include grounded suggestions from external LLM</span>
-                  </label>
-                  <p className="privacy-notice">{LLM_PRIVACY_NOTICE}</p>
-                </fieldset>
-
-                {singleError && (
-                  <div className="alert alert-error" role="alert">
-                    {singleError}
-                  </div>
-                )}
-
-                <div className="button-row">
-                  <button type="submit" className="btn btn-primary" disabled={singleLoading}>
-                    {singleLoading ? "Matching..." : "Match Resume"}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            {singleResult && <MatchResultsCard result={singleResult} title="Match Results" />}
-          </>
-        ) : (
-          <div className="saved-layout">
-            {!databaseConfigured && (
-              <div className="alert alert-warning" role="alert">
-                Saved jobs are unavailable because the backend database is not configured
-                (<code>database_configured: false</code>). You can still use the Match Single Job
-                tab without a database.
-              </div>
-            )}
-
-            <section className="card" aria-labelledby="save-job-heading">
-              <div className="saved-jobs-header">
-                <h2 id="save-job-heading" className="card-title">
-                  Save a Job Description
-                </h2>
-                <span className="cap-badge" aria-label="Saved jobs count">
-                  {jobsCount} / {maxJobsPerSession} saved
-                </span>
-              </div>
-              <p className="card-description">
-                Save job descriptions to your private browser session so you can rank them against
-                any PDF resume.
-              </p>
-
-              <form className="form-grid" onSubmit={handleSaveJob} noValidate>
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={jobTitleId} className="field-label">
-                      Job Title
-                    </label>
-                    <span className="char-counter">
-                      {newJobTitle.length} / {MAX_JOB_TITLE_CHARS}
-                    </span>
-                  </div>
-                  <input
-                    id={jobTitleId}
-                    type="text"
-                    className="text-input"
-                    maxLength={MAX_JOB_TITLE_CHARS}
-                    value={newJobTitle}
-                    onChange={(e) => setNewJobTitle(e.target.value)}
-                    placeholder="e.g., Senior Backend Engineer"
-                    disabled={!databaseConfigured}
-                  />
-                </div>
-
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={jobDescId} className="field-label">
-                      Job Description
-                    </label>
-                    <span
-                      className={`char-counter ${
-                        newJobDescription.length > maxJdChars ? "over-limit" : ""
-                      }`}
-                    >
-                      {newJobDescription.length.toLocaleString()} / {maxJdChars.toLocaleString()}
-                    </span>
-                  </div>
-                  <textarea
-                    id={jobDescId}
-                    className="text-area"
-                    value={newJobDescription}
-                    onChange={(e) => setNewJobDescription(e.target.value)}
-                    placeholder="Paste the job description to save..."
-                    disabled={!databaseConfigured}
-                  />
-                </div>
-
-                {jobsError && (
-                  <div className="alert alert-error" role="alert">
-                    {jobsError}
-                  </div>
-                )}
-
-                <div className="button-row">
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={!databaseConfigured || savingJob}
-                  >
-                    {savingJob ? "Saving..." : "Save Job"}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            <section className="card" aria-labelledby="saved-jobs-list-heading">
-              <div className="saved-jobs-header">
-                <h2 id="saved-jobs-list-heading" className="card-title">
-                  Saved Jobs
-                </h2>
-                <span className="cap-badge">
-                  {jobsCount} / {maxJobsPerSession}
-                </span>
-              </div>
-
-              {!databaseConfigured ? (
-                <p className="empty-state">Database storage is disabled.</p>
-              ) : jobsLoading ? (
-                <p className="empty-state">Loading saved jobs...</p>
-              ) : jobs.length === 0 ? (
-                <p className="empty-state">
-                  No jobs saved yet. Add a job description above to start ranking.
-                </p>
-              ) : (
-                <ul className="jobs-list">
-                  {jobs.map((job) => (
-                    <li key={job.id} className="job-row">
-                      <div className="job-row-main">
-                        <h3 className="job-row-title">{job.title}</h3>
-                        <p className="job-row-meta">
-                          {job.chunk_count} {job.chunk_count === 1 ? "chunk" : "chunks"}
-                        </p>
-                        <p className="job-row-preview">{previewDescription(job.description)}</p>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-danger"
-                        onClick={() => void handleDeleteJob(job.id)}
-                        disabled={deletingJobId === job.id}
-                        aria-label={`Delete ${job.title}`}
-                      >
-                        {deletingJobId === job.id ? "Deleting..." : "Delete"}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <section className="card" aria-labelledby="rank-jobs-heading">
-              <h2 id="rank-jobs-heading" className="card-title">
-                Rank Saved Jobs
-              </h2>
-              <p className="card-description">
-                Upload a PDF resume to score and rank all saved jobs from highest to lowest match.
-              </p>
-
-              <form className="form-grid" onSubmit={handleRankSubmit} noValidate>
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={rankFileId} className="field-label">
-                      Resume for Ranking (PDF only)
-                    </label>
-                    <span className="field-hint">
-                      Max {Math.round(maxPdfBytes / (1024 * 1024))} MB
-                    </span>
-                  </div>
-                  <input
-                    id={rankFileId}
-                    type="file"
-                    accept=".pdf,application/pdf"
-                    className="file-input"
-                    onChange={handleRankFileChange}
-                    aria-invalid={Boolean(rankFileError)}
-                    disabled={!databaseConfigured}
-                  />
-                  {rankFile && !rankFileError && (
-                    <span className="file-meta">
-                      Selected: {rankFile.name} ({formatBytes(rankFile.size)})
-                    </span>
-                  )}
-                  {rankFileError && (
-                    <div className="alert alert-error" role="alert">
-                      {rankFileError}
-                    </div>
-                  )}
-                </div>
-
-                <div className="field-group">
-                  <div className="field-header">
-                    <label htmlFor={rankWeightId} className="field-label">
-                      Skill Weight
-                    </label>
-                    <span className="weight-badge">
-                      {rankSkillWeight.toFixed(2)} ({rankSkillPct}% skill overlap /{" "}
-                      {100 - rankSkillPct}% embedding similarity)
-                    </span>
-                  </div>
-                  <div className="range-row">
-                    <input
-                      id={rankWeightId}
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      value={rankSkillWeight}
-                      onChange={(e) => setRankSkillWeight(parseFloat(e.target.value))}
-                      className="range-input"
-                      disabled={!databaseConfigured}
-                    />
-                  </div>
-                </div>
-
-                <fieldset className="privacy-fieldset">
-                  <legend>Optional LLM Suggestions</legend>
-                  <label htmlFor={rankSuggestId} className="checkbox-label">
-                    <input
-                      id={rankSuggestId}
-                      type="checkbox"
-                      checked={rankIncludeSuggestions}
-                      onChange={(e) => setRankIncludeSuggestions(e.target.checked)}
-                      disabled={!databaseConfigured}
-                    />
-                    <span>Include grounded suggestions from external LLM</span>
-                  </label>
-                  <p className="privacy-notice">{LLM_PRIVACY_NOTICE}</p>
-                </fieldset>
-
-                {rankError && (
-                  <div className="alert alert-error" role="alert">
-                    {rankError}
-                  </div>
-                )}
-
-                <div className="button-row">
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={!databaseConfigured || rankLoading}
-                  >
-                    {rankLoading ? "Ranking..." : "Rank Saved Jobs"}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            {sortedRankedResults && (
-              <section className="ranked-results" aria-label="Ranked Job Results">
-                {sortedRankedResults.length === 0 ? (
-                  <div className="alert alert-info">
-                    No saved jobs were available to rank.
-                  </div>
-                ) : (
-                  sortedRankedResults.map((entry, idx) => (
-                    <MatchResultsCard
-                      key={entry.job.id}
-                      rank={idx + 1}
-                      title={entry.job.title}
-                      result={entry.match}
-                    />
-                  ))
-                )}
-              </section>
-            )}
-          </div>
-        )}
-      </main>
-
-      <footer className="app-footer">
-        No accounts needed · Each browser uses a private session ID ({sessionId.slice(0, 8)}…) ·
-        Resumes are never stored.
-      </footer>
+    <div className="page-shell">
+      <div className={`page-inner${showingResult ? " page-inner-result" : ""}`}>
+        {!showingResult && <Header activeTab={activeTab} onSelectTab={setActiveTab} />}
+        <main
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: showingResult ? "24px" : "28px",
+          }}
+        >
+          {activeTab === "single" ? (
+            singleResult ? (
+              <ResultView result={singleResult} onBack={() => setSingleResult(null)} />
+            ) : (
+              <MatchView
+                file={singleFile}
+                fileError={singleFileError}
+                maxPdfBytes={maxPdfBytes}
+                jobDescription={jobDescription}
+                maxJdChars={maxJdChars}
+                skillWeight={singleSkillWeight}
+                includeSuggestions={singleIncludeSuggestions}
+                error={singleError}
+                loading={singleLoading}
+                onFileChange={handleSingleFileChange}
+                onJobDescriptionChange={(value) => {
+                  setJobDescription(value);
+                  if (singleError) setSingleError(null);
+                }}
+                onSkillWeightChange={setSingleSkillWeight}
+                onIncludeSuggestionsChange={setSingleIncludeSuggestions}
+                onSubmit={(event) => void handleSingleSubmit(event)}
+              />
+            )
+          ) : (
+            <SavedJobsView
+              databaseConfigured={databaseConfigured}
+              jobs={jobs}
+              jobsCount={jobsCount}
+              maxJobsPerSession={maxJobsPerSession}
+              jobsLoading={jobsLoading}
+              jobsError={jobsError}
+              newJobTitle={newJobTitle}
+              maxJobTitleChars={MAX_JOB_TITLE_CHARS}
+              newJobDescription={newJobDescription}
+              maxJdChars={maxJdChars}
+              savingJob={savingJob}
+              deletingJobId={deletingJobId}
+              rankFile={rankFile}
+              rankFileError={rankFileError}
+              rankSkillWeight={rankSkillWeight}
+              rankIncludeSuggestions={rankIncludeSuggestions}
+              rankLoading={rankLoading}
+              rankError={rankError}
+              sortedRankedResults={sortedRankedResults}
+              onNewJobTitleChange={setNewJobTitle}
+              onNewJobDescriptionChange={setNewJobDescription}
+              onSaveJob={(event) => void handleSaveJob(event)}
+              onDeleteJob={(jobId) => void handleDeleteJob(jobId)}
+              onRankFileChange={handleRankFileChange}
+              onRankSkillWeightChange={setRankSkillWeight}
+              onRankIncludeSuggestionsChange={setRankIncludeSuggestions}
+              onRankSubmit={(event) => void handleRankSubmit(event)}
+            />
+          )}
+        </main>
+        <footer className="app-footer">
+          No accounts needed · Private session ID · Resumes are never stored
+        </footer>
+      </div>
     </div>
   );
 }
